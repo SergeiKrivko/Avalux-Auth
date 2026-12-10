@@ -50,6 +50,23 @@ public interface IAuthClient
     public Task<AccountCredentials> GetAccessTokenAsync(Guid id, string provider, CancellationToken ct = default);
 
     /// <summary>
+    /// Быстрая проверка, является ли пользователь анонимным: он вошёл без авторизации,
+    /// и его аккаунт привязан к браузеру. Анонимным считается пользователь, у которого нет
+    /// ни одного живого аккаунта провайдера, отличного от анонимного; после линковки
+    /// полноценного аккаунта флаг становится <c>false</c> навсегда.
+    /// Используйте перед операциями, доступными только зарегистрированным пользователям
+    /// (например, оплатой): один запрос и один агрегатный запрос к БД, без списка аккаунтов.
+    /// Требует разрешение <c>readUserInfo</c>.
+    /// </summary>
+    /// <param name="id">ID пользователя</param>
+    /// <param name="ct">CancellationToken</param>
+    /// <returns><c>true</c>, если пользователь анонимный</returns>
+    /// <exception cref="HttpRequestException">
+    /// Пользователь не найден, принадлежит другому приложению или у токена нет разрешения.
+    /// </exception>
+    public Task<bool> IsAnonymousAsync(Guid id, CancellationToken ct = default);
+
+    /// <summary>
     /// Удаление пользователя.
     /// Требует разрешение <c>deleteUser</c>.
     /// </summary>

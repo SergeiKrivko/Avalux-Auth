@@ -49,6 +49,9 @@ builder.Services.AddScoped<IAuthorizationService, AuthorizationService>();
 builder.Services.AddScoped<ISigningKeyService, SigningKeyService>();
 builder.Services.AddScoped<ITokenService, TokenService>();
 builder.Services.AddScoped<IUserService, UserService>();
+// R-03: browser-bound anonymous users. The guest identity is a data-protected
+// cookie; the provider row of the application is the on/off switch.
+builder.Services.AddScoped<IAnonymousSessionService, AnonymousSessionService>();
 builder.Services.AddSingleton<IImageService, ImageService>();
 builder.Services.AddScoped<IPasswordService, PasswordService>();
 // R-01: password recovery. Tokens live in Redis (hashed, TTL, single use);
@@ -312,6 +315,20 @@ builder.Services.AddRateLimiter(options =>
             _ => new FixedWindowRateLimiterOptions
             {
                 PermitLimit = 20,
+                Window = TimeSpan.FromMinutes(10),
+                QueueLimit = 0,
+                AutoReplenishment = true,
+            }));
+
+    // R-03: every anonymous authorization request without a usable cookie inserts a
+    // user, so guest creation is capped per client IP. A browser that already holds a
+    // binding also passes through here, hence the generous window.
+    options.AddPolicy(Config.AnonymousSessionRateLimitPolicy, context =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            context.GetClientIpAddress(),
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 60,
                 Window = TimeSpan.FromMinutes(10),
                 QueueLimit = 0,
                 AutoReplenishment = true,

@@ -39,6 +39,14 @@ public interface IUserRepository
     public Task<int?> GetSessionVersionAsync(Guid userId, CancellationToken ct = default);
 
     /// <summary>
+    /// Whether the user has no live account of a real provider, i.e. is still an
+    /// anonymous (browser-bound) guest. <c>null</c> when the user does not exist or
+    /// was deleted. A user without any live account counts as anonymous, so a caller
+    /// that gates paid operations on this check fails closed (R-03).
+    /// </summary>
+    public Task<bool?> IsAnonymousAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>
     /// Revokes every session of the user: bumps the session version (so already
     /// issued access tokens stop validating) and deletes all refresh tokens.
     /// Both changes are applied atomically. Returns <c>false</c> when the user

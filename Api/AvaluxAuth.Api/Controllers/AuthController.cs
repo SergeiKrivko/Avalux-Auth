@@ -1,4 +1,5 @@
-﻿using System.Text.Encodings.Web;
+﻿using System.Globalization;
+using System.Text.Encodings.Web;
 using AvaluxAuth.Abstractions;
 using AvaluxAuth.Api.Schemas;
 using AvaluxAuth.Models;
@@ -6,6 +7,7 @@ using AvaluxAuth.Utils;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using IAuthorizationService = AvaluxAuth.Abstractions.IAuthorizationService;
 
 namespace AvaluxAuth.Api.Controllers;
@@ -19,6 +21,7 @@ public class AuthController(
     IProviderRepository providerRepository,
     IEnumerable<IAuthProvider> authProviders,
     IAuthorizationService authorizationService,
+    IConfiguration configuration,
     ILogger<AuthController> logger)
     : ControllerBase
 {
@@ -69,6 +72,69 @@ public class AuthController(
             if (processed.State.UserState != null)
                 builder.AddQuery("state", processed.State.UserState);
             return Redirect(builder.ToString());
+        }
+        catch (Exception e)
+        {
+            return ErrorHtml(e);
+        }
+    }
+
+    /// <summary>
+    /// R-03: issues a code for a browser-bound guest. The application must have the
+    /// anonymous provider connected; the browser receives a cookie that names its guest,
+    /// and following visits reuse that user while it has no real credential.
+    /// </summary>
+    /// <remarks>
+    /// This is a top-level browser navigation (like <c>/authorize</c>), which is what makes
+    /// the <c>SameSite=Lax</c> binding cookie usable across the client/auth site boundary.
+    /// </remarks>
+    [HttpGet("anonymous")]
+    [EnableRateLimiting(Config.AnonymousSessionRateLimitPolicy)]
+    public async Task<ActionResult> AuthorizeAnonymous(
+        [FromQuery(Name = "client_id")] string clientId,
+        [FromQuery(Name = "redirect_uri")] string redirectUri,
+        [FromQuery(Name = "state")] string? state = null,
+        [FromQuery(Name = "nonce")] string? nonce = null,
+        [FromQuery(Name = "code_challenge")] string? codeChallenge = null,
+        [FromQuery(Name = "code_challenge_method")] string? codeChallengeMethod = null,
+        CancellationToken ct = default)
+    {
+        // The application id is only known after validation, so the cookie is scoped by
+        // the public client id: one browser can be a guest of several clients at once.
+        var cookieName = Config.AnonymousCookieName(clientId);
+
+        try
+        {
+            var authorization = await oauthService.CreateAnonymousAuthorizationAsync(clientId, redirectUri,
+                codeChallenge, codeChallengeMethod, Request.Cookies[cookieName], ct);
+
+            Response.Cookies.Append(cookieName, authorization.BrowserCookie, new CookieOptions
+            {
+                HttpOnly = true,
+                Secure = true,
+                // Lax, not Strict: the client site navigates here cross-site, and Strict
+                // would withhold the cookie on exactly that top-level navigation.
+                SameSite = SameSiteMode.Lax,
+                Path = Config.AnonymousCookiePath,
+                IsEssential = true,
+                MaxAge = TimeSpan.FromDays(GetAnonymousLifetimeDays()),
+            });
+
+            var code = await authorizationService.CreateAuthorizationCodeAsync(authorization.UserId, clientId,
+                redirectUri, nonce, codeChallenge, codeChallengeMethod, ct);
+
+            var builder = new UrlBuilder(redirectUri).AddQuery("code", code);
+            if (state != null)
+                builder.AddQuery("state", state);
+
+            // The Location header carries a single-use code: never let it be cached.
+            Response.Headers.CacheControl = "no-store";
+            return Redirect(builder.ToString());
+        }
+        catch (AnonymousUsersNotEnabledException e)
+        {
+            logger.LogWarning(e, "Anonymous authorization is not enabled: clientId={ClientId}", clientId);
+            return AnonymousDisabledHtml();
         }
         catch (Exception e)
         {
@@ -182,11 +248,14 @@ public class AuthController(
         var userInfo = await userRepository.GetUserWithAccountsAsync(userId, ct);
         if (userInfo is null)
             return NotFound();
-        var providers = await providerRepository.GetAllProvidersAsync(userInfo.ApplicationId, ct);
+        var providers = (await providerRepository.GetAllProvidersAsync(userInfo.ApplicationId, ct)).ToList();
+        // R-03: a guest is a user whose live accounts are all anonymous.
+        var anonymousProviderId = providers.FirstOrDefault(p => p.ProviderId == AuthProviders.Anonymous)?.Id;
 
         return Ok(new UserInfoResponseSchema
         {
             Id = userInfo.Id,
+            IsAnonymous = userInfo.Accounts.All(account => account.ProviderId == anonymousProviderId),
             Accounts = userInfo.Accounts.Select(account => new AccountInfoSchema
             {
                 Provider = authProviders.First(p => p.Id == providers.First(x => x.Id == account.ProviderId).ProviderId)
@@ -216,6 +285,80 @@ public class AuthController(
             AccessToken = credentials.AccessToken ?? throw new Exception("Access token is null"),
             ExpiresAt = credentials.ExpiresAt,
         });
+    }
+
+    /// <summary>
+    /// Lifetime of the browser binding cookie (R-03). A configured value is clamped so a
+    /// typo cannot produce a guest session that outlives the data-protection key ring.
+    /// </summary>
+    private int GetAnonymousLifetimeDays()
+    {
+        return int.TryParse(configuration["Security:AnonymousLifetimeDays"], NumberStyles.Integer,
+            CultureInfo.InvariantCulture, out var days) && days > 0
+            ? Math.Min(days, Config.MaxAnonymousLifetimeDays)
+            : Config.DefaultAnonymousLifetimeDays;
+    }
+
+    /// <summary>
+    /// R-03: the client has not connected the anonymous provider, so guest accounts are
+    /// forbidden there. The page is static by design (H-02): nothing from the request is
+    /// reflected into the markup.
+    /// </summary>
+    private ContentResult AnonymousDisabledHtml()
+    {
+        Response.Headers["Content-Security-Policy"] =
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; " +
+            "form-action 'none'; frame-ancestors 'none'";
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Referrer-Policy"] = "no-referrer";
+        Response.Headers["Cache-Control"] = "no-store";
+
+        var html = """
+            <!DOCTYPE html>
+            <html lang="ru">
+            <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <title>Анонимный вход недоступен</title>
+                <style>
+                    body {
+                        font-family: Arial, sans-serif;
+                        margin: 40px;
+                        line-height: 1.6;
+                    }
+                    .error-container {
+                        max-width: 600px;
+                        margin: 0 auto;
+                        padding: 20px;
+                        border: 1px solid #f5c6cb;
+                        border-radius: 5px;
+                        background-color: #f8d7da;
+                        color: #721c24;
+                    }
+                    .error-title {
+                        font-size: 1.5em;
+                        font-weight: bold;
+                        margin-bottom: 10px;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="error-container">
+                    <div class="error-title">Анонимный вход недоступен</div>
+                    <div class="error-message">
+                        Приложение не разрешает гостевой вход. Вернитесь на сайт и войдите в аккаунт.
+                    </div>
+                </div>
+            </body>
+            </html>
+            """;
+
+        return new ContentResult
+        {
+            Content = html,
+            ContentType = "text/html; charset=utf-8",
+            StatusCode = StatusCodes.Status403Forbidden,
+        };
     }
 
     /// <summary>

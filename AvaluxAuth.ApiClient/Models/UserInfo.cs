@@ -3,6 +3,13 @@
 public class UserInfo
 {
     public required Guid Id { get; init; }
+
+    /// <summary>
+    /// R-03: пользователь вошёл без авторизации и его аккаунт привязан к браузеру.
+    /// Для быстрой проверки без списка аккаунтов есть <c>IAuthClient.IsAnonymousAsync</c>.
+    /// </summary>
+    public bool IsAnonymous { get; init; }
+
     public required AccountInfo[] Accounts { get; init; }
 }
 

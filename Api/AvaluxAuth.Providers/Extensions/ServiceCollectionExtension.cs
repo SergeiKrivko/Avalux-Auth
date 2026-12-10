@@ -12,6 +12,8 @@ public static class ServiceCollectionExtension
             serviceCollection.AddScoped<IProviderFactory, ProviderFactory>();
 
             serviceCollection.AddScoped<IAuthProvider, PasswordAuthProvider>();
+            // R-03: browser-bound guest accounts; allowed per application by adding its row.
+            serviceCollection.AddScoped<IAuthProvider, AnonymousAuthProvider>();
             serviceCollection.AddScoped<IAuthProvider, YandexAuthProvider>();
             serviceCollection.AddScoped<IAuthProvider, GoogleAuthProvider>();
             serviceCollection.AddScoped<IAuthProvider, GitHubAuthProvider>();

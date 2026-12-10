@@ -193,6 +193,22 @@ public class UserRepository(AvaluxAuthDbContext dbContext) : IUserRepository
             .FirstOrDefaultAsync(ct);
     }
 
+    public async Task<bool?> IsAnonymousAsync(Guid userId, CancellationToken ct = default)
+    {
+        // One round trip: a guest is a live user whose accounts all belong to the
+        // anonymous provider (or who has no live account at all, which also covers an
+        // account soft-deleted together with a disabled provider row). R-03.
+        var res = await dbContext.Users
+            .Where(x => x.Id == userId && x.DeletedAt == null)
+            .Select(x => new
+            {
+                IsAnonymous = !x.Accounts.Any(a =>
+                    a.DeletedAt == null && a.Provider.ProviderId != AuthProviders.Anonymous)
+            })
+            .FirstOrDefaultAsync(ct);
+        return res?.IsAnonymous;
+    }
+
     public async Task<bool> RevokeSessionsAsync(Guid userId, CancellationToken ct = default)
     {
         // Access tokens are stateless: the version bump is what invalidates them.

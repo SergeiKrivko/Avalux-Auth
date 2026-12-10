@@ -73,6 +73,16 @@ public class AuthClient(HttpClient httpClient) : IAuthClient
         resp.EnsureSuccessStatusCode();
     }
 
+    public async Task<bool> IsAnonymousAsync(Guid id, CancellationToken ct = default)
+    {
+        // R-03: a dedicated endpoint instead of the account list, so the check stays cheap
+        // enough to run on every payment attempt.
+        var resp = await httpClient.GetAsync($"api/v1/service/users/{id}/anonymous", ct);
+        resp.EnsureSuccessStatusCode();
+        var data = await resp.Content.ReadFromJsonAsync<AnonymousStatus>(JsonOptions, ct);
+        return data?.IsAnonymous ?? throw new Exception("Invalid response");
+    }
+
     public async Task<IEnumerable<SubscriptionPlan>> GetSubscriptionPlansAsync(CancellationToken ct = default)
     {
         var resp = await httpClient.GetAsync($"api/v1/service/subscriptions/plans", ct);

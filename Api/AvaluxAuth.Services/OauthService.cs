@@ -16,6 +16,7 @@ public class OauthService(
     ILinkCodeRepository linkCodeRepository,
     IAccountRepository accountRepository,
     IUserRepository userRepository,
+    IAnonymousSessionService anonymousSessionService,
     ISecretProtector secretProtector,
     IConfiguration configuration,
     IImageService imageService,
@@ -32,25 +33,40 @@ public class OauthService(
         return linkCode;
     }
 
+    public async Task<AnonymousAuthorization> CreateAnonymousAuthorizationAsync(string clientId, string redirectUri,
+        string? codeChallenge, string? codeChallengeMethod, string? browserCookie, CancellationToken ct = default)
+    {
+        // R-03: a guest is created only for an otherwise valid authorization request, so a
+        // malformed link cannot flood the user table. The provider row is the switch: without
+        // it anonymous users are forbidden for this client.
+        var application = await GetAuthorizedApplicationAsync(clientId, redirectUri, ct);
+
+        var providerSettings = await providerRepository.GetProviderByProviderIdAsync(application.Id,
+            AuthProviders.Anonymous, ct);
+        if (providerSettings == null)
+            throw new AnonymousUsersNotEnabledException("Anonymous users are not enabled for this application");
+
+        ValidatePkce(application, codeChallenge, codeChallengeMethod);
+
+        return await anonymousSessionService.GetOrCreateAsync(application.Id, providerSettings.Id, browserCookie, ct);
+    }
+
     public async Task<string> GetAuthUrlAsync(string clientId, string providerKey, string redirectUri,
         string? userState, string? userNonce, string? linkCode, string? codeChallenge, string? codeChallengeMethod,
         CancellationToken ct = default)
     {
-        var application = await applicationRepository.GetApplicationByClientIdAsync(clientId, ct);
-        if (application == null)
-            throw new Exception("Client not found");
-
-        if (string.IsNullOrEmpty(redirectUri) || !application.Parameters.RedirectUrls.Contains(redirectUri))
-            throw new Exception("Invalid redirect url");
-
-        // RFC 6749 §3.1.2: the redirection endpoint URI must not include a fragment.
-        if (redirectUri.Contains('#'))
-            throw new Exception("Invalid redirect url");
+        var application = await GetAuthorizedApplicationAsync(clientId, redirectUri, ct);
 
         ValidatePkce(application, codeChallenge, codeChallengeMethod);
 
         if (!providerFactory.TryGetProvider(providerKey, out var provider))
             throw new Exception("Provider not found");
+
+        // R-03: the anonymous provider is a switch, not an OAuth flow, and it must never be
+        // linked to an existing user through /authorize.
+        if (provider.Id == AuthProviders.Anonymous)
+            throw new Exception("Anonymous authorization is available only at /api/v1/auth/anonymous");
+
         var providerSettings = await providerRepository.GetProviderByProviderIdAsync(application.Id, provider.Id, ct);
         if (providerSettings == null)
             throw new Exception("Provider is not added to this application");
@@ -89,6 +105,27 @@ public class OauthService(
         return provider.Id == 0
             ? $"{configuration["Api:ApiUrl"]}/login?state={state}"
             : provider.GetAuthUrl(providerSettings.Parameters, GetCallbackUrl(provider.Key), state);
+    }
+
+    /// <summary>
+    /// Application and redirect URI of an authorization request. Shared by the provider
+    /// flow and the anonymous flow (R-03) so both enforce the same rules.
+    /// </summary>
+    private async Task<Application> GetAuthorizedApplicationAsync(string clientId, string redirectUri,
+        CancellationToken ct)
+    {
+        var application = await applicationRepository.GetApplicationByClientIdAsync(clientId, ct);
+        if (application == null)
+            throw new Exception("Client not found");
+
+        if (string.IsNullOrEmpty(redirectUri) || !application.Parameters.RedirectUrls.Contains(redirectUri))
+            throw new Exception("Invalid redirect url");
+
+        // RFC 6749 §3.1.2: the redirection endpoint URI must not include a fragment.
+        if (redirectUri.Contains('#'))
+            throw new Exception("Invalid redirect url");
+
+        return application;
     }
 
     private string GetCallbackUrl(string providerKey)
