@@ -29,9 +29,27 @@ public interface IAuthClient
     /// </summary>
     /// <param name="provider">Строковый идентификатор провайдера. Например: <c>google</c>, <c>yandex</c>, <c>github</c></param>
     /// <param name="redirectUrl">Url, на который будет перенаправлен пользователь после авторизации в провайдере</param>
-    /// <returns>URL для открытия в браузере. Метод генерирует PKCE S256 verifier и <c>state</c>; обмен кода
-    /// (<c>GetTokenAsync</c>) должен выполняться на том же экземпляре клиента.</returns>
+    /// <returns>URL для открытия в браузере. Метод генерирует PKCE S256 verifier и <c>state</c> и сохраняет их
+    /// в <see cref="IPendingAuthorizationStore"/>; обмен кода (<c>GetTokenAsync</c>) может выполнять другой
+    /// экземпляр клиента, если хранилище переживает перезагрузку страницы.</returns>
+    /// <exception cref="InvalidOperationException">Хранилище умеет сохранять только асинхронно;
+    /// используйте <see cref="GetAuthorizationUrlAsync"/>.</exception>
     public string GetAuthorizationUrl(string provider, string redirectUrl);
+
+    /// <summary>
+    /// Асинхронный вариант <see cref="GetAuthorizationUrl"/>. Нужен браузерным приложениям
+    /// (Blazor Server, WebView без синхронного JS interop), где сохранение verifier требует
+    /// ожидания, а также когда хранилище не умеет работать синхронно.
+    /// После перехода на страницу провайдера и обратно verifier остаётся в
+    /// <see cref="IPendingAuthorizationStore"/>, поэтому вход можно завершить на новом
+    /// экземпляре клиента (например, в Blazor WebAssembly после полной перезагрузки).
+    /// </summary>
+    /// <param name="provider">Строковый идентификатор провайдера. Например: <c>google</c>, <c>yandex</c>, <c>github</c></param>
+    /// <param name="redirectUrl">Url, на который будет перенаправлен пользователь после авторизации в провайдере</param>
+    /// <param name="ct">CancellationToken</param>
+    /// <returns>URL для открытия в браузере</returns>
+    public Task<string> GetAuthorizationUrlAsync(string provider, string redirectUrl, CancellationToken ct = default)
+        => Task.FromResult(GetAuthorizationUrl(provider, redirectUrl));
 
     /// <summary>
     /// Получение ссылки для авторизации и линковки нового аккаунта к старым.
@@ -49,6 +67,8 @@ public interface IAuthClient
 
     /// <summary>
     /// Завершение авторизации. Авторизует текущий клиент.
+    /// Verifier берётся из <see cref="IPendingAuthorizationStore"/>, поэтому в браузере метод
+    /// можно вызывать после полной перезагрузки страницы (в том числе на новом экземпляре клиента).
     /// </summary>
     /// <param name="code">Код авторизации (query-параметр <c>code</c>)</param>
     /// <param name="ct">CancellationToken</param>

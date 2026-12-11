@@ -9,27 +9,53 @@ using Avalux.Auth.UserClient.Models;
 
 namespace Avalux.Auth.UserClient;
 
-public class AuthClient(
-    HttpClient httpClient,
-    string clientId,
-    string clientSecret = "",
-    ICredentialsStore? credentialsStore = null) : IAuthClient
+public class AuthClient : IAuthClient
 {
-    public UserCredentials? Credentials { get; private set; }
+    private readonly HttpClient httpClient;
+    private readonly string clientId;
+    private readonly string clientSecret;
+    private readonly ICredentialsStore? credentialsStore;
+    private readonly IPendingAuthorizationStore pendingAuthorizationStore;
 
     // PKCE state for the authorization in flight (H-05/C-02). The desktop client is a public
     // client: the code is bound to the verifier, and `state` protects against a forged redirect.
-    private string? _codeVerifier;
-    private string? _pendingState;
-    private string? _pendingRedirectUrl;
-    public bool IsAuthenticated => Credentials != null;
-    public string? AccessToken => Credentials?.AccessToken;
+    // The request is persisted through IPendingAuthorizationStore so that browser clients
+    // (Blazor WebAssembly) keep the verifier across the full page reload caused by the redirect
+    // to the provider and back.
+    private PendingAuthorization? _pendingAuthorization;
+
+    public AuthClient(HttpClient httpClient, string clientId, string clientSecret = "",
+        ICredentialsStore? credentialsStore = null) : this(httpClient, clientId, clientSecret, credentialsStore, null)
+    {
+    }
+
+    public AuthClient(HttpClient httpClient, string clientId, string clientSecret,
+        ICredentialsStore? credentialsStore, IPendingAuthorizationStore? pendingAuthorizationStore)
+    {
+        this.httpClient = httpClient;
+        this.clientId = clientId;
+        this.clientSecret = clientSecret;
+        this.credentialsStore = credentialsStore;
+        this.pendingAuthorizationStore = pendingAuthorizationStore ?? new InMemoryPendingAuthorizationStore();
+    }
 
     public AuthClient(string apiUrl, string clientId, string clientSecret = "",
         ICredentialsStore? credentialsStore = null) : this(
-        new HttpClient { BaseAddress = new Uri(apiUrl) }, clientId, clientSecret, credentialsStore)
+        new HttpClient { BaseAddress = new Uri(apiUrl) }, clientId, clientSecret, credentialsStore, null)
     {
     }
+
+    public AuthClient(string apiUrl, string clientId, string clientSecret, ICredentialsStore? credentialsStore,
+        IPendingAuthorizationStore? pendingAuthorizationStore) : this(
+        new HttpClient { BaseAddress = new Uri(apiUrl) }, clientId, clientSecret, credentialsStore,
+        pendingAuthorizationStore)
+    {
+    }
+
+    public UserCredentials? Credentials { get; private set; }
+
+    public bool IsAuthenticated => Credentials != null;
+    public string? AccessToken => Credentials?.AccessToken;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -38,32 +64,78 @@ public class AuthClient(
 
     public string GetAuthorizationUrl(string provider, string redirectUrl)
     {
-        return BuildAuthorizationUrl(provider, redirectUrl);
+        var pending = CreatePending(provider, redirectUrl, false);
+        PersistPendingSynchronously(pending);
+        return BuildAuthorizationUrl(pending, null);
+    }
+
+    public async Task<string> GetAuthorizationUrlAsync(string provider, string redirectUrl,
+        CancellationToken ct = default)
+    {
+        var pending = CreatePending(provider, redirectUrl, false);
+        await PersistPendingAsync(pending, ct);
+        return BuildAuthorizationUrl(pending, null);
     }
 
     public async Task<string> GetLinkUrl(string provider, string redirectUrl, CancellationToken ct = default)
     {
-        return BuildAuthorizationUrl(provider, redirectUrl, await GetLinkCodeAsync(ct));
+        var (_, url) = await CreateLinkAuthorizationAsync(provider, redirectUrl, ct);
+        return url;
     }
 
-    private string BuildAuthorizationUrl(string provider, string redirectUrl, string? linkCode = null)
+    private async Task<(PendingAuthorization Pending, string Url)> CreateLinkAuthorizationAsync(string provider,
+        string redirectUrl, CancellationToken ct)
     {
-        var verifier = Pkce.CreateCodeVerifier();
-        var state = Pkce.CreateState();
-        _codeVerifier = verifier;
-        _pendingState = state;
-        _pendingRedirectUrl = redirectUrl;
+        var linkCode = await GetLinkCodeAsync(ct);
+        var pending = CreatePending(provider, redirectUrl, true);
+        await PersistPendingAsync(pending, ct);
+        return (pending, BuildAuthorizationUrl(pending, linkCode));
+    }
 
+    private PendingAuthorization CreatePending(string provider, string redirectUrl, bool isLink)
+    {
+        return new PendingAuthorization
+        {
+            ClientId = clientId,
+            Provider = provider,
+            State = Pkce.CreateState(),
+            CodeVerifier = Pkce.CreateCodeVerifier(),
+            RedirectUrl = redirectUrl,
+            IsLink = isLink,
+        };
+    }
+
+    private string BuildAuthorizationUrl(PendingAuthorization pending, string? linkCode)
+    {
         var url = $"{httpClient.BaseAddress?.AbsoluteUri}api/v1/auth/authorize" +
-                  $"?provider={Uri.EscapeDataString(provider)}" +
+                  $"?provider={Uri.EscapeDataString(pending.Provider)}" +
                   $"&client_id={Uri.EscapeDataString(clientId)}" +
-                  $"&redirect_uri={Uri.EscapeDataString(redirectUrl)}" +
-                  $"&state={Uri.EscapeDataString(state)}" +
-                  $"&code_challenge={Pkce.CreateCodeChallenge(verifier)}" +
+                  $"&redirect_uri={Uri.EscapeDataString(pending.RedirectUrl)}" +
+                  $"&state={Uri.EscapeDataString(pending.State)}" +
+                  $"&code_challenge={Pkce.CreateCodeChallenge(pending.CodeVerifier)}" +
                   "&code_challenge_method=S256";
         if (linkCode != null)
             url += $"&link_code={Uri.EscapeDataString(linkCode)}";
         return url;
+    }
+
+    private async Task PersistPendingAsync(PendingAuthorization pending, CancellationToken ct)
+    {
+        _pendingAuthorization = pending;
+        await pendingAuthorizationStore.SaveAsync(pending, ct);
+    }
+
+    private void PersistPendingSynchronously(PendingAuthorization pending)
+    {
+        // Blocking inside Blazor WebAssembly would deadlock, so the synchronous API is only
+        // offered for stores that can persist without awaiting (in-memory, in-process JS interop).
+        if (!pendingAuthorizationStore.IsSynchronous)
+            throw new InvalidOperationException(
+                $"The pending authorization store '{pendingAuthorizationStore.GetType().Name}' persists " +
+                "asynchronously; use GetAuthorizationUrlAsync instead of GetAuthorizationUrl.");
+
+        _pendingAuthorization = pending;
+        pendingAuthorizationStore.SaveAsync(pending, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     private async Task<string> GetLinkCodeAsync(CancellationToken ct = default)
@@ -80,23 +152,24 @@ public class AuthClient(
 
     public async Task<UserCredentials> GetTokenAsync(string code, CancellationToken ct = default)
     {
-        var verifier = _codeVerifier;
-        var redirectUrl = _pendingRedirectUrl;
-        _codeVerifier = null;
-        _pendingState = null;
-        _pendingRedirectUrl = null;
+        var pending = _pendingAuthorization;
+        _pendingAuthorization = null;
+        if (pending == null)
+            pending = await pendingAuthorizationStore.LoadAsync(clientId, ct);
+        await pendingAuthorizationStore.ClearAsync(clientId, ct);
 
-        if (string.IsNullOrEmpty(verifier) || string.IsNullOrEmpty(redirectUrl))
+        if (pending == null || pending.IsExpired)
             throw new InvalidOperationException(
-                "GetAuthorizationUrl must be called before GetTokenAsync: the PKCE verifier is not available");
+                "GetAuthorizationUrl/GetAuthorizationUrlAsync must be called before GetTokenAsync: " +
+                "the PKCE verifier is not available");
 
         var form = new Dictionary<string, string>
         {
             { "grant_type", "authorization_code" },
             { "client_id", clientId },
             { "code", code },
-            { "redirect_uri", redirectUrl },
-            { "code_verifier", verifier },
+            { "redirect_uri", pending.RedirectUrl },
+            { "code_verifier", pending.CodeVerifier },
         };
         if (!string.IsNullOrEmpty(clientSecret))
             form["client_secret"] = clientSecret;
@@ -216,29 +289,30 @@ public class AuthClient(
     public async Task<UserCredentials> AuthorizeInstalledAsync(string provider, string redirectUrl,
         CancellationToken ct = default)
     {
-        var url = GetAuthorizationUrl(provider, redirectUrl);
-        var code = await OpenAndReceiveCodeAsync(url, redirectUrl, ct);
+        var pending = CreatePending(provider, redirectUrl, false);
+        await PersistPendingAsync(pending, ct);
+        var url = BuildAuthorizationUrl(pending, null);
+        var code = await OpenAndReceiveCodeAsync(url, redirectUrl, pending.State, ct);
         return await GetTokenAsync(code, ct);
     }
 
     public async Task LinkInstalledAsync(string provider, string redirectUrl, CancellationToken ct = default)
     {
-        await RefreshTokenAsync(false, ct);
-        var url = await GetLinkUrl(provider, redirectUrl, ct);
+        var (pending, url) = await CreateLinkAuthorizationAsync(provider, redirectUrl, ct);
         // The link flow does not exchange the code, but the redirect must still carry our state.
-        await OpenAndReceiveCodeAsync(url, redirectUrl, ct);
-        _codeVerifier = null;
-        _pendingState = null;
-        _pendingRedirectUrl = null;
+        await OpenAndReceiveCodeAsync(url, redirectUrl, pending.State, ct);
+        _pendingAuthorization = null;
+        await pendingAuthorizationStore.ClearAsync(clientId, ct);
     }
 
-    private async Task<string> OpenAndReceiveCodeAsync(string url, string redirectUrl, CancellationToken ct)
+    private async Task<string> OpenAndReceiveCodeAsync(string url, string redirectUrl, string expectedState,
+        CancellationToken ct)
     {
         OpenUrl(url);
-        var result = await ReceiveAuthCodeAsync(redirectUrl, _pendingState, ct);
+        var result = await ReceiveAuthCodeAsync(redirectUrl, expectedState, ct);
         if (result.Code == null)
             throw new Exception("Authorization failed");
-        if (!string.Equals(result.State, _pendingState, StringComparison.Ordinal))
+        if (!string.Equals(result.State, expectedState, StringComparison.Ordinal))
             throw new Exception("Authorization state mismatch");
         return result.Code;
     }
