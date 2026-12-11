@@ -52,6 +52,41 @@ public interface IAuthClient
         => Task.FromResult(GetAuthorizationUrl(provider, redirectUrl));
 
     /// <summary>
+    /// Получение ссылки для гостевого (анонимного) входа: пользователь попадает на сайт, ничего
+    /// не вводя, но получает аккаунт, привязанный к браузеру. Приложение должно разрешать
+    /// гостевой вход — в админке к нему подключён провайдер «Анонимный пользователь»; иначе
+    /// сервер вернёт страницу <c>403</c>.
+    /// </summary>
+    /// <remarks>
+    /// Ссылку нужно открывать обычным переходом браузера (top-level navigation), а не запросом
+    /// <c>HttpClient</c>/<c>fetch</c>: сервер отвечает редиректом на <c>redirectUrl</c> с
+    /// <c>code</c> и ставит cookie-привязку к браузеру. Клиент cookie не хранит и не читает —
+    /// это делает браузер; для Blazor WebAssembly достаточно
+    /// <see cref="BrowserPendingAuthorizationStore"/>, чтобы verifier пережил перезагрузку
+    /// страницы после редиректа, а обмен кода cookie не требует.
+    /// Дальше код обменивается обычным <see cref="GetTokenAsync"/>.
+    /// </remarks>
+    /// <param name="redirectUrl">Url, на который сервер вернёт пользователя с кодом</param>
+    /// <returns>URL для открытия в браузере. Метод генерирует PKCE S256 verifier и <c>state</c>
+    /// и сохраняет их в <see cref="IPendingAuthorizationStore"/>.</returns>
+    /// <exception cref="InvalidOperationException">Хранилище умеет сохранять только асинхронно;
+    /// используйте <see cref="GetAnonymousAuthorizationUrlAsync"/>.</exception>
+    public string GetAnonymousAuthorizationUrl(string redirectUrl);
+
+    /// <summary>
+    /// Асинхронный вариант <see cref="GetAnonymousAuthorizationUrl"/>. Нужен браузерным
+    /// приложениям, где сохранение verifier требует ожидания (Blazor Server, асинхронный
+    /// JS interop), а также когда хранилище не умеет работать синхронно.
+    /// После перезагрузки страницы вход можно завершить на новом экземпляре клиента:
+    /// ожидающий запрос лежит в <see cref="IPendingAuthorizationStore"/>.
+    /// </summary>
+    /// <param name="redirectUrl">Url, на который сервер вернёт пользователя с кодом</param>
+    /// <param name="ct">CancellationToken</param>
+    /// <returns>URL для открытия в браузере</returns>
+    public Task<string> GetAnonymousAuthorizationUrlAsync(string redirectUrl, CancellationToken ct = default)
+        => Task.FromResult(GetAnonymousAuthorizationUrl(redirectUrl));
+
+    /// <summary>
     /// Получение ссылки для авторизации и линковки нового аккаунта к старым.
     /// Не проверяет существование провайдера, но для успешной авторизации
     /// он должен быть подключен через интерфейс администратора.
@@ -170,6 +205,22 @@ public interface IAuthClient
     [SupportedOSPlatform("Linux")]
     [SupportedOSPlatform("Macos")]
     public Task<UserCredentials> AuthorizeInstalledAsync(string provider, string redirectUrl, CancellationToken ct = default);
+
+    /// <summary>
+    /// Полный процесс гостевого входа для десктопного или консольного приложения:
+    /// открывает браузер на гостевом endpoint, принимает код на <c>redirectUrl</c> и меняет
+    /// его на токены. Cookie браузера клиенту не нужны и никуда не сохраняются: дальше аккаунт
+    /// живёт на сохранённом refresh-токене. Если браузер не сохранил привязку, сервер создаст
+    /// нового гостя — прежний остаётся доступен по своему refresh-токену.
+    /// </summary>
+    /// <param name="redirectUrl">Url для приема кода авторизации. Должен быть <c>http://localhost:{port}</c></param>
+    /// <param name="ct">CancellationToken</param>
+    /// <returns>Пара токенов (доступа + обновления) и время, до которого действителен токен доступа</returns>
+    [SupportedOSPlatform("Windows")]
+    [SupportedOSPlatform("Linux")]
+    [SupportedOSPlatform("Macos")]
+    public Task<UserCredentials> AuthorizeAnonymousInstalledAsync(string redirectUrl,
+        CancellationToken ct = default);
 
     /// <summary>
     /// Полный процесс добавления аккаунта для десктопного или консольного приложения.

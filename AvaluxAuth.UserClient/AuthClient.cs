@@ -62,6 +62,12 @@ public class AuthClient : IAuthClient
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
+    /// <summary>
+    /// Ключ провайдера анонимных (гостевых) пользователей на сервере: он же приходит в
+    /// <see cref="Models.AccountInfo.Provider"/> у гостевого аккаунта.
+    /// </summary>
+    public const string AnonymousProviderKey = "anonymous";
+
     public string GetAuthorizationUrl(string provider, string redirectUrl)
     {
         var pending = CreatePending(provider, redirectUrl, false);
@@ -75,6 +81,20 @@ public class AuthClient : IAuthClient
         var pending = CreatePending(provider, redirectUrl, false);
         await PersistPendingAsync(pending, ct);
         return BuildAuthorizationUrl(pending, null);
+    }
+
+    public string GetAnonymousAuthorizationUrl(string redirectUrl)
+    {
+        var pending = CreatePending(AnonymousProviderKey, redirectUrl, false);
+        PersistPendingSynchronously(pending);
+        return BuildAnonymousAuthorizationUrl(pending);
+    }
+
+    public async Task<string> GetAnonymousAuthorizationUrlAsync(string redirectUrl, CancellationToken ct = default)
+    {
+        var pending = CreatePending(AnonymousProviderKey, redirectUrl, false);
+        await PersistPendingAsync(pending, ct);
+        return BuildAnonymousAuthorizationUrl(pending);
     }
 
     public async Task<string> GetLinkUrl(string provider, string redirectUrl, CancellationToken ct = default)
@@ -117,6 +137,20 @@ public class AuthClient : IAuthClient
         if (linkCode != null)
             url += $"&link_code={Uri.EscapeDataString(linkCode)}";
         return url;
+    }
+
+    private string BuildAnonymousAuthorizationUrl(PendingAuthorization pending)
+    {
+        // R-03: гостевой вход — отдельный endpoint; через /authorize анонимный провайдер
+        // использовать нельзя. Сервер по этому URL создаст (или найдёт по cookie) гостя и
+        // вернёт редирект на redirect_uri с code; cookie ставит и хранит браузер, клиент её
+        // не читает и никуда не сохраняет.
+        return $"{httpClient.BaseAddress?.AbsoluteUri}api/v1/auth/anonymous" +
+               $"?client_id={Uri.EscapeDataString(clientId)}" +
+               $"&redirect_uri={Uri.EscapeDataString(pending.RedirectUrl)}" +
+               $"&state={Uri.EscapeDataString(pending.State)}" +
+               $"&code_challenge={Pkce.CreateCodeChallenge(pending.CodeVerifier)}" +
+               "&code_challenge_method=S256";
     }
 
     private async Task PersistPendingAsync(PendingAuthorization pending, CancellationToken ct)
@@ -293,6 +327,16 @@ public class AuthClient : IAuthClient
         await PersistPendingAsync(pending, ct);
         var url = BuildAuthorizationUrl(pending, null);
         var code = await OpenAndReceiveCodeAsync(url, redirectUrl, pending.State, ct);
+        return await GetTokenAsync(code, ct);
+    }
+
+    public async Task<UserCredentials> AuthorizeAnonymousInstalledAsync(string redirectUrl,
+        CancellationToken ct = default)
+    {
+        var pending = CreatePending(AnonymousProviderKey, redirectUrl, false);
+        await PersistPendingAsync(pending, ct);
+        var code = await OpenAndReceiveCodeAsync(BuildAnonymousAuthorizationUrl(pending), redirectUrl,
+            pending.State, ct);
         return await GetTokenAsync(code, ct);
     }
 

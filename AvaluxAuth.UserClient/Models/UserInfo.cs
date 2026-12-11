@@ -3,6 +3,14 @@
 public class UserInfo
 {
     public required Guid Id { get; init; }
+
+    /// <summary>
+    /// Пользователь вошёл как гость и его аккаунт ещё привязан к браузеру: ни одного аккаунта
+    /// реального провайдера у него нет. После линковки пароля или OAuth-аккаунта флаг
+    /// становится <c>false</c> навсегда.
+    /// </summary>
+    public bool IsAnonymous { get; init; }
+
     public required AccountInfo[] Accounts { get; init; }
 }
 
